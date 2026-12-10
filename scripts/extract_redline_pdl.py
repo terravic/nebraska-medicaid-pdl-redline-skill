@@ -10,24 +10,18 @@ Includes automatic discovery to find the newest monthly release dynamically.
 """
 
 import argparse
+import math
 import os
 import re
 import sys
 import tempfile
+import urllib.error
 import urllib.request
-from urllib.parse import urljoin
-
-# Prevent bytecode compilation from writing .pyc files
-sys.dont_write_bytecode = True
-os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
-
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from urllib.parse import urljoin, urlparse
 
 import pandas as pd
 import pdfplumber
-
-# Common Nebraska DHHS PDL Reason Codes
-KNOWN_REASON_CODES = {"NR", "CL", "QL", "AL", "PA", "ST", "MB"}
 
 # Official Nebraska DHHS PDL Portal URL
 NEBRASKA_PDL_LISTINGS_URL = "https://nebraska.fhsc.com/PDL/PDLlistings.asp"
@@ -43,6 +37,52 @@ DEFAULT_NONPREF_MAX_X = 398.0
 DEFAULT_TOP_MARGIN = 100.0
 DEFAULT_BOTTOM_MARGIN = 720.0
 
+# Minimum horizontal gap (pt) separating distinct table columns on a single line
+COLUMN_GAP_PT = 18.0
+
+# Upper bounds for page ranges and HTTP downloads
+MAX_PAGE_NUMBER = 10000
+MAX_PORTAL_HTML_BYTES = 2 * 1024 * 1024
+MAX_PDF_BYTES = 50 * 1024 * 1024
+
+
+def _log_stderr(msg: str) -> None:
+    """Print to stderr without crashing on narrow console encodings (e.g. Windows cp1252)."""
+    try:
+        print(msg, file=sys.stderr)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stderr, "encoding", None) or "utf-8"
+        safe = msg.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(safe, file=sys.stderr)
+
+
+def _validate_http_url(url: str, allowed_hosts: Optional[Set[str]] = None) -> str:
+    """Validate that a URL uses http/https with a non-empty (and optionally allowlisted) host."""
+    if not isinstance(url, str):
+        raise ValueError(f"URL must be a string: {url!r}")
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"Invalid URL scheme/host: {url!r}")
+    if allowed_hosts is not None and parsed.hostname.lower() not in allowed_hosts:
+        raise ValueError(f"Untrusted host in URL: {url!r}")
+    return cleaned
+
+
+def _read_bounded(resp: Any, max_bytes: int) -> bytes:
+    """Read up to max_bytes from an HTTP response; raise ValueError if exceeded."""
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(min(65536, max_bytes - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"Response exceeded maximum allowed size of {max_bytes} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
 
 def resolve_latest_pdl_url(
     portal_url: str = NEBRASKA_PDL_LISTINGS_URL,
@@ -54,11 +94,19 @@ def resolve_latest_pdl_url(
     Scrapes all 'NE_PDL-YYYYMMDD.pdf' links, parses the YYYYMMDD date,
     and returns the latest release URL and date string.
     """
+    validated_portal = _validate_http_url(portal_url)
+    portal_host = (urlparse(validated_portal).hostname or "").lower()
+    allowed_hosts = {portal_host}
+    is_default_portal = validated_portal == NEBRASKA_PDL_LISTINGS_URL
+
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     try:
-        req = urllib.request.Request(portal_url, headers=headers)
+        req = urllib.request.Request(validated_portal, headers=headers)
         with urllib.request.urlopen(req, timeout=15) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
+            final_url = resp.geturl() if hasattr(resp, "geturl") else None
+            if final_url:
+                _validate_http_url(final_url, allowed_hosts=allowed_hosts)
+            html = _read_bounded(resp, MAX_PORTAL_HTML_BYTES).decode("utf-8", errors="ignore")
 
         # Find all href links matching NE_PDL-YYYYMMDD.pdf
         matches = re.findall(
@@ -70,10 +118,19 @@ def resolve_latest_pdl_url(
             # Sort by date integer (YYYYMMDD) descending to get the newest file
             sorted_matches = sorted(matches, key=lambda m: int(m[1]), reverse=True)
             latest_href, latest_date = sorted_matches[0]
-            latest_url = urljoin(portal_url, latest_href)
+            latest_url = _validate_http_url(
+                urljoin(validated_portal, latest_href),
+                allowed_hosts=allowed_hosts,
+            )
             return latest_url, latest_date
-    except Exception as e:
-        print(f"Notice: Dynamic portal resolution encountered: {e}. Using fallback URL.", file=sys.stderr)
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        if not is_default_portal:
+            raise
+        _log_stderr(f"Notice: Dynamic portal resolution encountered: {e}. Using fallback URL.")
+        return FALLBACK_PDL_URL, None
+
+    if not is_default_portal:
+        raise ValueError(f"No NE_PDL PDF links found at {validated_portal!r}")
 
     return FALLBACK_PDL_URL, None
 
@@ -88,11 +145,15 @@ def is_red_color(
     Determine whether a PDF character non_stroking_color represents Red.
     Handles RGB tuples (0.0-1.0 or 0-255) and CMYK tuples.
     """
-    if color is None:
+    if not isinstance(color, (tuple, list)) or len(color) not in (3, 4):
         return False
-    if isinstance(color, (int, float)):
-        return False
-    if not isinstance(color, (tuple, list)):
+    if any(
+        isinstance(v, bool)
+        or not isinstance(v, (int, float))
+        or not math.isfinite(v)
+        or not (0.0 <= v <= 255.0)
+        for v in color
+    ):
         return False
 
     # Handle RGB (3 components)
@@ -104,13 +165,10 @@ def is_red_color(
         return r >= r_min and g <= g_max and b <= b_max
 
     # Handle CMYK (4 components) - Pure red is C=0, M=1, Y=1, K=0
-    elif len(color) == 4:
-        c, m, y, k = color
-        if max(c, m, y, k) > 1.0:
-            c, m, y, k = c / 255.0, m / 255.0, y / 255.0, k / 255.0
-        return c <= 0.25 and m >= 0.75 and y >= 0.75 and k <= 0.25
-
-    return False
+    c, m, y, k = color
+    if max(c, m, y, k) > 1.0:
+        c, m, y, k = c / 255.0, m / 255.0, y / 255.0, k / 255.0
+    return c <= 0.25 and m >= 0.75 and y >= 0.75 and k <= 0.25
 
 
 def is_non_drug_note(text: str) -> bool:
@@ -167,28 +225,46 @@ def parse_line_characters(
     base_chars_y0 = [c["y0"] for c in non_ws if c["size"] >= base_size - 0.5]
     min_base_y0 = min(base_chars_y0) if base_chars_y0 else 0.0
 
-    base_text_parts = []
-    sup_text_parts = []
-
+    kinds: List[str] = []
     for c in line_chars:
-        # Whitespace characters inherit classification based on neighbors
         if not c["text"].strip():
-            base_text_parts.append(c["text"])
-            continue
-
-        is_sup = False
-        if base_size - c["size"] >= 1.5:
-            is_sup = True
-        elif (c["y0"] - min_base_y0) >= 1.8:
-            is_sup = True
-
-        if is_sup:
-            sup_text_parts.append(c["text"])
+            kinds.append("ws")
+        elif base_size - c["size"] >= 1.5 or (c["y0"] - min_base_y0) >= 1.8:
+            kinds.append("sup")
         else:
-            base_text_parts.append(c["text"])
+            kinds.append("base")
 
-    drug_name = "".join(base_text_parts).strip()
-    sup_raw = "".join(sup_text_parts).strip()
+    # Precompute next non-whitespace classification so spaces between superscripts stay in sup_text_parts
+    next_kind: List[Optional[str]] = [None] * len(kinds)
+    upcoming: Optional[str] = None
+    for i in range(len(kinds) - 1, -1, -1):
+        if kinds[i] != "ws":
+            upcoming = kinds[i]
+        next_kind[i] = upcoming
+
+    base_text_parts: List[str] = []
+    sup_text_parts: List[str] = []
+    prev_non_ws: Optional[str] = None
+
+    for c, kind, nxt in zip(line_chars, kinds, next_kind):
+        if kind == "ws":
+            if prev_non_ws == "sup" and nxt == "sup":
+                sup_text_parts.append(" ")
+            else:
+                base_text_parts.append(" ")
+        elif kind == "sup":
+            if prev_non_ws == "base" and sup_text_parts and not sup_text_parts[-1].isspace():
+                sup_text_parts.append(" ")
+            sup_text_parts.append(c["text"])
+            prev_non_ws = "sup"
+        else:
+            if prev_non_ws == "sup" and base_text_parts and not base_text_parts[-1].isspace():
+                base_text_parts.append(" ")
+            base_text_parts.append(c["text"])
+            prev_non_ws = "base"
+
+    drug_name = re.sub(r"\s+", " ", "".join(base_text_parts)).strip()
+    sup_raw = re.sub(r"[®™℠]+", " ", "".join(sup_text_parts)).strip()
 
     # Format suffix
     suffix = None
@@ -272,64 +348,89 @@ def extract_red_drugs_from_page(
     if not red_chars:
         return []
 
-    # Cluster red characters into lines
+    # Cluster red characters into horizontal lines, then split each line into
+    # column segments on wide x-gaps so same-row columns never bleed together
+    # while allowing single entries that overflow their column edge (e.g. ALBENZA).
     lines = cluster_chars_into_lines(red_chars)
 
     parsed_lines = []
     for line in lines:
-        non_ws = [c for c in line if c["text"].strip()]
-        if not non_ws:
-            continue
-
-        # Sort characters left-to-right (crucial for proper superscript handling)
         line.sort(key=lambda c: c["x0"])
-        min_x = min(c["x0"] for c in non_ws)
+        segments: List[List[Dict[str, Any]]] = []
+        seg_max_x1 = 0.0
+        for ch in line:
+            ch_x1 = ch.get("x1", ch["x0"])
+            if not segments:
+                segments.append([ch])
+                seg_max_x1 = ch_x1
+                continue
 
-        # Classify column
-        if min_x < pref_max_x:
-            col_cat = "Preferred Agents"
-        elif min_x < nonpref_max_x:
-            col_cat = "Non-Preferred Agents"
-        else:
-            # Skip Prior Authorization / Criteria column
-            continue
+            gap = ch["x0"] - seg_max_x1
+            crosses_col = (
+                seg_max_x1 < pref_max_x <= ch["x0"]
+                or seg_max_x1 < nonpref_max_x <= ch["x0"]
+            )
+            if gap >= COLUMN_GAP_PT or (crosses_col and gap >= 8.0):
+                segments.append([ch])
+                seg_max_x1 = ch_x1
+            else:
+                segments[-1].append(ch)
+                if ch_x1 > seg_max_x1:
+                    seg_max_x1 = ch_x1
 
-        # Split base drug name and superscript suffix
-        drug_name_part, suffix_part = parse_line_characters(line)
+        for seg in segments:
+            non_ws = [c for c in seg if c["text"].strip()]
+            if not non_ws:
+                continue
 
-        # Exclude administrative / general note texts
-        if is_non_drug_note(drug_name_part):
-            continue
-        if not drug_name_part and not suffix_part:
-            continue
+            min_x = min(c["x0"] for c in non_ws)
 
-        parsed_lines.append(
-            {
-                "top": min(c["top"] for c in non_ws),
-                "bottom": max(c["bottom"] for c in non_ws),
-                "x0": min_x,
-                "x1": max(c["x1"] for c in non_ws),
-                "base_text": drug_name_part,
-                "suffix": suffix_part,
-                "column": col_cat,
-            }
-        )
+            # Classify column
+            if min_x < pref_max_x:
+                col_cat = "Preferred Agents"
+            elif min_x < nonpref_max_x:
+                col_cat = "Non-Preferred Agents"
+            else:
+                # Skip Prior Authorization / Criteria column
+                continue
+
+            # Split base drug name and superscript suffix
+            drug_name_part, suffix_part = parse_line_characters(seg)
+
+            # Exclude administrative / general note texts
+            if is_non_drug_note(drug_name_part):
+                continue
+            if not drug_name_part and not suffix_part:
+                continue
+
+            parsed_lines.append(
+                {
+                    "top": min(c["top"] for c in non_ws),
+                    "bottom": max(c["bottom"] for c in non_ws),
+                    "x0": min_x,
+                    "x1": max(c.get("x1", c["x0"]) for c in non_ws),
+                    "base_text": drug_name_part,
+                    "suffix": suffix_part,
+                    "column": col_cat,
+                }
+            )
 
     if not parsed_lines:
         return []
 
-    # Merge multi-line drug entries (e.g. wrapped names or indented dosage forms)
+    # Merge multi-line drug entries per column so interleaved columns do not break wraps
     merged_entries: List[Dict[str, Any]] = []
+    last_by_col: Dict[str, Dict[str, Any]] = {}
     for pl in parsed_lines:
-        if not merged_entries:
+        prev = last_by_col.get(pl["column"])
+        if prev is None:
             merged_entries.append(pl)
+            last_by_col[pl["column"]] = pl
             continue
 
-        prev = merged_entries[-1]
         is_continuation = False
-
-        # Must be in the same column and vertically adjacent (within 10pt)
-        if pl["column"] == prev["column"] and 0 <= (pl["top"] - prev["bottom"]) < 10.0:
+        # Vertically adjacent within the same column (allow small glyph overlap)
+        if -2.0 <= (pl["top"] - prev["bottom"]) < 10.0:
             if (
                 prev["base_text"].count("(") > prev["base_text"].count(")")
                 or prev["base_text"].endswith("-")
@@ -347,9 +448,10 @@ def extract_red_drugs_from_page(
                 prev["suffix"] = (
                     (prev["suffix"] + ", " if prev["suffix"] else "") + pl["suffix"]
                 ).strip()
-            prev["bottom"] = pl["bottom"]
+            prev["bottom"] = max(prev["bottom"], pl["bottom"])
         else:
             merged_entries.append(pl)
+            last_by_col[pl["column"]] = pl
 
     # Format final records
     records = []
@@ -371,7 +473,7 @@ def extract_red_drugs_from_page(
 
 
 def extract_pdl_redline(
-    source: Optional[Union[str, bytes]] = None,
+    source: Optional[Union[str, os.PathLike, bytes]] = None,
     pages: Optional[List[int]] = None,
     top_margin: float = DEFAULT_TOP_MARGIN,
     bottom_margin: float = DEFAULT_BOTTOM_MARGIN,
@@ -380,7 +482,7 @@ def extract_pdl_redline(
 ) -> pd.DataFrame:
     """
     Extract all redline drugs from a Nebraska PDL PDF source.
-    If source is None, empty, or 'latest', dynamically queries the Nebraska DHHS portal
+    If source is None or 'latest', dynamically queries the Nebraska DHHS portal
     to locate and download the newest monthly PDF release.
 
     Returns a pandas DataFrame with columns:
@@ -389,44 +491,78 @@ def extract_pdl_redline(
       - Reason Code / Suffix
       - Column Category
     """
-    temp_file = None
-    file_path = ""
+    if pages is not None:
+        if not pages:
+            raise ValueError("pages must be a non-empty list of 1-indexed page numbers")
+        invalid_pages = [
+            p for p in pages
+            if isinstance(p, bool) or not isinstance(p, int) or not (1 <= p <= MAX_PAGE_NUMBER)
+        ]
+        if invalid_pages:
+            raise ValueError(f"Invalid page number(s): {invalid_pages}")
+
+    if isinstance(source, os.PathLike):
+        source = os.fspath(source)
 
     # If no source provided or 'latest', dynamically resolve newest monthly PDF
-    if source is None or (isinstance(source, str) and source.strip().lower() in {"", "latest"}):
-        print("Checking Nebraska DHHS portal for the latest monthly PDL release...", file=sys.stderr)
+    if source is None or (isinstance(source, str) and source.strip().lower() == "latest"):
+        _log_stderr("Checking Nebraska DHHS portal for the latest monthly PDL release...")
         resolved_url, release_date = resolve_latest_pdl_url()
         if release_date:
-            print(f"Located latest release: {resolved_url} (Release: {release_date})", file=sys.stderr)
+            _log_stderr(f"Located latest release: {resolved_url} (Release: {release_date})")
         else:
-            print(f"Using default PDL URL: {resolved_url}", file=sys.stderr)
+            _log_stderr(f"Using default PDL URL: {resolved_url}")
         source = resolved_url
-
-    if isinstance(source, str) and (
-        source.startswith("http://") or source.startswith("https://")
-    ):
-        print(f"Downloading PDL from: {source} ...", file=sys.stderr)
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        req = urllib.request.Request(source, headers=headers)
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            content = resp.read()
-        fd, temp_file = tempfile.mkstemp(suffix=".pdf")
-        with open(fd, "wb") as f:
-            f.write(content)
-        file_path = temp_file
     elif isinstance(source, str):
-        file_path = source
-    elif isinstance(source, bytes):
-        fd, temp_file = tempfile.mkstemp(suffix=".pdf")
-        with open(fd, "wb") as f:
-            f.write(source)
-        file_path = temp_file
+        source = source.strip()
+        if not source:
+            raise ValueError("source must be a non-empty file path, URL, 'latest', or None")
+    elif not isinstance(source, bytes):
+        raise TypeError(f"Unsupported source type: {type(source).__name__}")
 
+    is_uri = False
+    if isinstance(source, str):
+        parsed = urlparse(source)
+        # Treat explicit URI schemes (excluding 1-letter Windows drive letters) as URLs
+        if "://" in source or (bool(parsed.scheme) and len(parsed.scheme) > 1):
+            source = _validate_http_url(source)
+            is_uri = True
+
+    temp_file: Optional[str] = None
     all_records = []
     try:
+        if isinstance(source, str) and is_uri:
+            _log_stderr(f"Downloading PDL from: {source} ...")
+            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+            req = urllib.request.Request(source, headers=headers)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                final_url = resp.geturl() if hasattr(resp, "geturl") else None
+                if final_url:
+                    _validate_http_url(final_url)
+                content = _read_bounded(resp, MAX_PDF_BYTES)
+            fd, temp_file = tempfile.mkstemp(suffix=".pdf")
+            with os.fdopen(fd, "wb") as f:
+                f.write(content)
+            file_path = temp_file
+        elif isinstance(source, bytes):
+            fd, temp_file = tempfile.mkstemp(suffix=".pdf")
+            with os.fdopen(fd, "wb") as f:
+                f.write(source)
+            file_path = temp_file
+        else:
+            file_path = source
+
         with pdfplumber.open(file_path) as pdf:
             total_pages = len(pdf.pages)
-            page_indices = range(total_pages) if pages is None else [p - 1 for p in pages if 1 <= p <= total_pages]
+            if pages is None:
+                page_indices: Union[range, List[int]] = range(total_pages)
+            else:
+                out_of_range = [p for p in pages if p > total_pages]
+                if out_of_range:
+                    raise ValueError(
+                        f"Requested page(s) out of range for {total_pages}-page PDF: {out_of_range}"
+                    )
+                page_indices = [p - 1 for p in pages]
 
             for page_idx in page_indices:
                 page_num = page_idx + 1
@@ -461,21 +597,45 @@ def extract_pdl_redline(
 
 def parse_page_range(arg: str) -> List[int]:
     """
-    Parse a page range string like '1-5,8,11-15' into a list of integers.
+    Parse a page range string like '1-5,8,11-15' into a sorted list of 1-indexed integers.
+    Raises ValueError on empty, malformed, inverted, zero/negative, or oversized ranges.
     """
-    pages = set()
-    for part in arg.split(","):
-        part = part.strip()
+    if not isinstance(arg, str) or not arg.strip():
+        raise ValueError("--pages must be a non-empty page specification")
+
+    pages: Set[int] = set()
+    for raw_part in arg.split(","):
+        part = raw_part.strip()
+        if not part:
+            raise ValueError(f"Empty segment in --pages: {arg!r}")
         if "-" in part:
-            start_s, end_s = part.split("-", 1)
-            start, end = int(start_s), int(end_s)
+            bounds = [b.strip() for b in part.split("-")]
+            if (
+                len(bounds) != 2
+                or not (bounds[0].isascii() and bounds[0].isdigit())
+                or not (bounds[1].isascii() and bounds[1].isdigit())
+            ):
+                raise ValueError(f"Invalid page range: {part!r}")
+            start, end = int(bounds[0]), int(bounds[1])
+            if start < 1 or end < start or end > MAX_PAGE_NUMBER:
+                raise ValueError(f"Page range out of bounds or inverted: {part!r}")
             pages.update(range(start, end + 1))
-        elif part:
-            pages.add(int(part))
+        else:
+            if not (part.isascii() and part.isdigit()):
+                raise ValueError(f"Invalid page number: {part!r}")
+            page_num = int(part)
+            if not (1 <= page_num <= MAX_PAGE_NUMBER):
+                raise ValueError(f"Page number out of bounds: {part!r}")
+            pages.add(page_num)
+
     return sorted(pages)
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
     parser = argparse.ArgumentParser(
         description="Extract redline drug changes and superscript suffixes from Nebraska Medicaid PDL PDFs."
     )
@@ -488,13 +648,12 @@ def main():
     parser.add_argument(
         "-o",
         "--output",
-        help="Output CSV file path.",
+        help="Output CSV (or .xlsx) file path.",
     )
     parser.add_argument(
         "--excel",
-        nargs="?",
-        const="output.xlsx",
-        help="Export output to Excel (.xlsx) file with optional path.",
+        metavar="XLSX_PATH",
+        help="Export output to Excel (.xlsx) file at XLSX_PATH.",
     )
     parser.add_argument(
         "--pages",
@@ -508,11 +667,44 @@ def main():
 
     args = parser.parse_args()
 
-    pages = parse_page_range(args.pages) if args.pages else None
+    input_arg = args.input.strip() if isinstance(args.input, str) else ""
+    if not input_arg:
+        parser.error("input must be a non-empty path, URL, or 'latest'")
 
-    df = extract_pdl_redline(args.input, pages=pages)
+    pages = None
+    if args.pages is not None:
+        try:
+            pages = parse_page_range(args.pages)
+        except ValueError as e:
+            parser.error(str(e))
 
-    print(f"Extraction complete. Found {len(df)} redline drug entries.\n", file=sys.stderr)
+    output_path = None
+    if args.output is not None:
+        output_path = args.output.strip()
+        if not output_path:
+            parser.error("-o/--output must be a non-empty file path")
+
+    excel_path = None
+    if args.excel is not None:
+        excel_path = args.excel.strip()
+        if not excel_path:
+            parser.error("--excel must be a non-empty .xlsx file path")
+        if not excel_path.lower().endswith(".xlsx"):
+            parser.error("--excel path must end with .xlsx")
+
+    if input_arg.lower() != "latest" and "://" not in input_arg:
+        input_abs = os.path.abspath(input_arg)
+        for target in (output_path, excel_path):
+            if target and os.path.abspath(target) == input_abs:
+                parser.error(f"Output path cannot overwrite input file: {target}")
+
+    try:
+        df = extract_pdl_redline(input_arg, pages=pages)
+    except (ValueError, TypeError, FileNotFoundError, urllib.error.URLError, OSError) as e:
+        _log_stderr(f"Error: {e}")
+        sys.exit(1)
+
+    _log_stderr(f"Extraction complete. Found {len(df)} redline drug entries.\n")
 
     if args.summary:
         print("=== REDLINE DRUGS SUMMARY ===")
@@ -526,22 +718,21 @@ def main():
             print(df["Page Number"].value_counts().sort_index().to_string())
         print("==============================\n")
 
-    if args.output:
-        os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-        if args.output.lower().endswith(".xlsx"):
-            df.to_excel(args.output, index=False, engine="openpyxl")
-            print(f"Successfully saved {len(df)} records to Excel: {args.output}")
+    if output_path is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        if output_path.lower().endswith(".xlsx"):
+            df.to_excel(output_path, index=False, engine="openpyxl")
+            print(f"Successfully saved {len(df)} records to Excel: {output_path}")
         else:
-            df.to_csv(args.output, index=False)
-            print(f"Successfully saved {len(df)} records to CSV: {args.output}")
+            df.to_csv(output_path, index=False)
+            print(f"Successfully saved {len(df)} records to CSV: {output_path}")
 
-    if args.excel:
-        excel_path = args.excel
+    if excel_path is not None:
         os.makedirs(os.path.dirname(os.path.abspath(excel_path)), exist_ok=True)
         df.to_excel(excel_path, index=False, engine="openpyxl")
         print(f"Successfully saved {len(df)} records to Excel: {excel_path}")
 
-    if not args.output and not args.excel:
+    if output_path is None and excel_path is None:
         if df.empty:
             print("No redline drugs found.")
         else:

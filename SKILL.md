@@ -58,7 +58,7 @@ python3 scripts/extract_redline_pdl.py -o redline_drugs.csv --summary
 ```bash
 python3 scripts/extract_redline_pdl.py "https://nebraska.fhsc.com/downloads/PDL/NE_PDL-20260803.pdf" -o redline_drugs.csv --summary
 # or for a local file:
-python3 scripts/extract_redline_pdl.py path/to/pdl.pdf -o redline_drugs.xlsx --excel --summary
+python3 scripts/extract_redline_pdl.py path/to/pdl.pdf --excel redline_drugs.xlsx --summary
 ```
 
 ### Option C: Extract Specific Page Ranges

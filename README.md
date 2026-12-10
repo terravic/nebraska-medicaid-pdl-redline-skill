@@ -80,7 +80,7 @@ The agent will automatically generate a clean, structured table with the followi
 │   └── run_tests.py                  # Standalone test runner
 ├── tests/
 │   ├── __init__.py
-│   └── test_pdl_extractor.py         # Pytest test suite (13 unit & integration tests)
+│   └── test_pdl_extractor.py         # Pytest unit & integration test suite
 ├── examples/
 │   ├── sample_pdl.pdf                # 3-page sample PDF mimicking NE PDL layout
 │   ├── sample_output.csv             # Example CSV extraction output

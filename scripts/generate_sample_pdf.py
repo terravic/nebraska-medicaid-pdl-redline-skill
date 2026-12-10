@@ -6,11 +6,6 @@ and superscript reason codes used by Nebraska DHHS PDL publications.
 """
 
 import os
-import sys
-
-# Prevent bytecode compilation from writing .pyc files
-sys.dont_write_bytecode = True
-os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
