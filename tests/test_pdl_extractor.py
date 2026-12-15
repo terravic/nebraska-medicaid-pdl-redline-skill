@@ -98,102 +98,62 @@ def test_clean_text_formatting():
 # ----------------------------------------------------------------------
 # 3. Superscript & Line Character Splitting Unit Tests
 # ----------------------------------------------------------------------
-def test_parse_line_characters_trailing_suffix():
-    # Base: 'tapentadol SOLN' (size=10.0, y0=100.0)
-    # Suffix: 'NR' (size=6.5, y0=103.5)
+def _make_line_chars(*runs):
+    """Build synthetic pdfplumber character dicts from (text, is_superscript) tuples."""
     chars = []
     x = 10.0
-    for ch in "tapentadol SOLN":
-        chars.append({"text": ch, "size": 10.0, "y0": 100.0, "x0": x})
-        x += 6.0
-    for ch in "NR":
-        chars.append({"text": ch, "size": 6.5, "y0": 103.5, "x0": x})
-        x += 4.0
+    for text, is_sup in runs:
+        size, y0, step = (6.5, 103.5, 4.0) if is_sup else (10.0, 100.0, 6.0)
+        for ch in text:
+            chars.append({"text": ch, "size": size, "y0": y0, "x0": x})
+            x += step
+    return chars
 
+
+def test_parse_line_characters_trailing_suffix():
+    chars = _make_line_chars(("tapentadol SOLN", False), ("NR", True))
     name, suffix = parse_line_characters(chars)
     assert name == "tapentadol SOLN"
     assert suffix == "NR"
 
 
 def test_parse_line_characters_embedded_multi_suffix():
-    # 'LIPFENDRA (enlicitide)' (10pt) + 'NR,QL' (6.5pt) + ' TAB' (10pt)
-    chars = []
-    x = 10.0
-    for ch in "LIPFENDRA (enlicitide)":
-        chars.append({"text": ch, "size": 10.0, "y0": 100.0, "x0": x})
-        x += 6.0
-    for ch in "NR,QL":
-        chars.append({"text": ch, "size": 6.5, "y0": 103.5, "x0": x})
-        x += 4.0
-    for ch in " TAB":
-        chars.append({"text": ch, "size": 10.0, "y0": 100.0, "x0": x})
-        x += 6.0
-
+    chars = _make_line_chars(
+        ("LIPFENDRA (enlicitide)", False),
+        ("NR,QL", True),
+        (" TAB", False),
+    )
     name, suffix = parse_line_characters(chars)
     assert name == "LIPFENDRA (enlicitide) TAB"
     assert suffix == "NR, QL"
 
 
 def test_parse_line_characters_no_suffix():
-    # 'ALBENZA (albendazole)' (all 10pt)
-    chars = []
-    x = 10.0
-    for ch in "ALBENZA (albendazole)":
-        chars.append({"text": ch, "size": 10.0, "y0": 100.0, "x0": x})
-        x += 6.0
-
+    chars = _make_line_chars(("ALBENZA (albendazole)", False))
     name, suffix = parse_line_characters(chars)
     assert name == "ALBENZA (albendazole)"
     assert suffix is None
 
 
 def test_parse_line_characters_space_separated_and_embedded_superscripts():
-    # Space-separated superscripts: 'drugA TAB' + sup 'NR QL'
-    chars = []
-    x = 10.0
-    for ch in "drugA TAB":
-        chars.append({"text": ch, "size": 10.0, "y0": 100.0, "x0": x})
-        x += 6.0
-    for ch in "NR QL":
-        chars.append({"text": ch, "size": 6.5, "y0": 103.5, "x0": x})
-        x += 4.0
-
-    name, suffix = parse_line_characters(chars)
+    # Space-separated superscripts
+    name, suffix = parse_line_characters(_make_line_chars(("drugA TAB", False), ("NR QL", True)))
     assert name == "drugA TAB"
     assert suffix == "NR, QL"
 
-    # Embedded superscript without adjacent spaces: 'tapentadol' + sup 'NR' + 'SOLN'
-    chars2 = []
-    x = 10.0
-    for ch in "tapentadol":
-        chars2.append({"text": ch, "size": 10.0, "y0": 100.0, "x0": x})
-        x += 6.0
-    for ch in "NR":
-        chars2.append({"text": ch, "size": 6.5, "y0": 103.5, "x0": x})
-        x += 4.0
-    for ch in "SOLN":
-        chars2.append({"text": ch, "size": 10.0, "y0": 100.0, "x0": x})
-        x += 6.0
-
-    name2, suffix2 = parse_line_characters(chars2)
-    assert name2 == "tapentadol SOLN"
-    assert suffix2 == "NR"
+    # Embedded superscript without adjacent spaces
+    name, suffix = parse_line_characters(
+        _make_line_chars(("tapentadol", False), ("NR", True), ("SOLN", False))
+    )
+    assert name == "tapentadol SOLN"
+    assert suffix == "NR"
 
     # Trademark superscript symbols should not be emitted as reason codes
-    chars3 = []
-    x = 10.0
-    for ch in "BRAND":
-        chars3.append({"text": ch, "size": 10.0, "y0": 100.0, "x0": x})
-        x += 6.0
-    chars3.append({"text": "®", "size": 6.5, "y0": 103.5, "x0": x})
-    x += 4.0
-    for ch in " TAB":
-        chars3.append({"text": ch, "size": 10.0, "y0": 100.0, "x0": x})
-        x += 6.0
-
-    name3, suffix3 = parse_line_characters(chars3)
-    assert name3 == "BRAND TAB"
-    assert suffix3 is None
+    name, suffix = parse_line_characters(
+        _make_line_chars(("BRAND", False), ("®", True), (" TAB", False))
+    )
+    assert name == "BRAND TAB"
+    assert suffix is None
 
 
 # ----------------------------------------------------------------------
@@ -266,7 +226,7 @@ def test_sample_pdf_extraction(sample_pdf_path):
     assert p2.loc[2, "Column Category"] == "Non-Preferred Agents"
 
     assert p2.loc[3, "Drug Name"] == "ALBENZA (albendazole)"
-    assert pd.isna(p2.loc[3, "Reason Code / Suffix"]) or p2.loc[3, "Reason Code / Suffix"] is None
+    assert pd.isna(p2.loc[3, "Reason Code / Suffix"])
     assert p2.loc[3, "Column Category"] == "Non-Preferred Agents"
 
     # Verify Page 3 items
@@ -362,32 +322,21 @@ def test_column_separation_and_interleaved_wraps(tmp_path):
     ]
 
 
-def test_export_csv_and_excel(sample_pdf_path):
+def test_export_csv_and_excel(sample_pdf_path, tmp_path):
     df = extract_pdl_redline(sample_pdf_path)
+    csv_path = tmp_path / "out.csv"
+    xlsx_path = tmp_path / "out.xlsx"
 
-    with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as f_csv:
-        csv_path = f_csv.name
-    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f_xlsx:
-        xlsx_path = f_xlsx.name
+    df.to_csv(csv_path, index=False)
+    df.to_excel(xlsx_path, index=False, engine="openpyxl")
 
-    try:
-        df.to_csv(csv_path, index=False)
-        df.to_excel(xlsx_path, index=False, engine="openpyxl")
+    df_csv = pd.read_csv(csv_path)
+    assert len(df_csv) == len(df)
+    assert list(df_csv.columns) == list(df.columns)
 
-        # Verify CSV reload
-        df_csv = pd.read_csv(csv_path)
-        assert len(df_csv) == len(df)
-        assert list(df_csv.columns) == list(df.columns)
-
-        # Verify Excel reload
-        df_xlsx = pd.read_excel(xlsx_path, engine="openpyxl")
-        assert len(df_xlsx) == len(df)
-        assert list(df_xlsx.columns) == list(df.columns)
-    finally:
-        if os.path.exists(csv_path):
-            os.remove(csv_path)
-        if os.path.exists(xlsx_path):
-            os.remove(xlsx_path)
+    df_xlsx = pd.read_excel(xlsx_path, engine="openpyxl")
+    assert len(df_xlsx) == len(df)
+    assert list(df_xlsx.columns) == list(df.columns)
 
 
 # ----------------------------------------------------------------------
@@ -548,7 +497,7 @@ def test_extract_source_path_https_and_bounded_pdf(sample_pdf_path, monkeypatch)
 # ----------------------------------------------------------------------
 # 8. CLI, Encoding & Test Runner Regression Tests
 # ----------------------------------------------------------------------
-def test_cli_excel_and_fail_closed_flags(sample_pdf_path, tmp_path):
+def test_cli_excel_and_fail_closed_flags(sample_pdf_path, tmp_path, monkeypatch):
     script = str(REPO_ROOT / "scripts" / "extract_redline_pdl.py")
 
     # --excel with explicit .xlsx path writes ONLY that file (no stray output.xlsx)
@@ -586,13 +535,10 @@ def test_cli_excel_and_fail_closed_flags(sample_pdf_path, tmp_path):
         [sample_pdf_path, "--pages", "999"],
         [""],
     ]:
-        bad_res = subprocess.run(
-            [sys.executable, script, *bad_args],
-            cwd=str(tmp_path),
-            capture_output=True,
-            text=True,
-        )
-        assert bad_res.returncode != 0, f"Expected failure for args {bad_args}"
+        monkeypatch.setattr(sys, "argv", [script, *bad_args])
+        with pytest.raises(SystemExit) as exc_info:
+            extractor.main()
+        assert exc_info.value.code != 0, f"Expected failure for args {bad_args}"
 
 
 def test_cli_cp1252_unicode_stdio(sample_pdf_path, tmp_path):
