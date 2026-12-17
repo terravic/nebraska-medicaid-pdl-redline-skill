@@ -2,12 +2,15 @@
 Unit and Integration Tests for Nebraska Medicaid PDL Redline Skill
 """
 
+import http.server
 import io
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 import pytest
@@ -395,9 +398,9 @@ def test_resolve_latest_pdl_url_mocked(monkeypatch):
         b'<a href="/downloads/PDL/NE_PDL-20260915.pdf">Sept</a>'
     )
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
-        lambda req, timeout=15: _FakeHTTPResponse(html, req.full_url),
+        urllib.request.OpenerDirector,
+        "open",
+        lambda self, req, timeout=15: _FakeHTTPResponse(html, req.full_url),
     )
 
     url, date_str = resolve_latest_pdl_url()
@@ -406,10 +409,10 @@ def test_resolve_latest_pdl_url_mocked(monkeypatch):
 
 
 def test_resolve_latest_pdl_url_fallback_and_fail_closed(monkeypatch):
-    def fail_urlopen(req, timeout=15):
+    def fail_open(self, req, timeout=15):
         raise urllib.error.URLError("offline")
 
-    monkeypatch.setattr(urllib.request, "urlopen", fail_urlopen)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fail_open)
 
     # Default portal falls back gracefully on network outage
     url, date_str = resolve_latest_pdl_url()
@@ -422,20 +425,20 @@ def test_resolve_latest_pdl_url_fallback_and_fail_closed(monkeypatch):
 
 
 def test_resolve_latest_pdl_url_ssrf_and_bounded_reads(monkeypatch):
-    # file:// scheme rejected before urlopen is called
-    def fail_if_called(req, timeout=15):
-        raise AssertionError("urlopen must not be called for non-http(s) schemes")
+    # file:// scheme rejected before opener.open is called
+    def fail_if_called(self, req, timeout=15):
+        raise AssertionError("opener.open must not be called for non-http(s) schemes")
 
-    monkeypatch.setattr(urllib.request, "urlopen", fail_if_called)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fail_if_called)
     with pytest.raises(ValueError, match="Invalid URL scheme"):
         resolve_latest_pdl_url("file:///etc/passwd")
 
     # Cross-origin scraped href rejected
     evil_html = b'<a href="http://evil.example/NE_PDL-20991231.pdf">Evil</a>'
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
-        lambda req, timeout=15: _FakeHTTPResponse(evil_html, req.full_url),
+        urllib.request.OpenerDirector,
+        "open",
+        lambda self, req, timeout=15: _FakeHTTPResponse(evil_html, req.full_url),
     )
     with pytest.raises(ValueError, match="Untrusted host"):
         resolve_latest_pdl_url()
@@ -443,12 +446,105 @@ def test_resolve_latest_pdl_url_ssrf_and_bounded_reads(monkeypatch):
     # Oversized HTML response rejected
     monkeypatch.setattr(extractor, "MAX_PORTAL_HTML_BYTES", 64)
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
-        lambda req, timeout=15: _FakeHTTPResponse(b"x" * 100, req.full_url),
+        urllib.request.OpenerDirector,
+        "open",
+        lambda self, req, timeout=15: _FakeHTTPResponse(b"x" * 100, req.full_url),
     )
     with pytest.raises(ValueError, match="maximum allowed size"):
         resolve_latest_pdl_url()
+
+
+def test_fetch_url_bytes_validates_redirects_before_following(monkeypatch):
+    # Isolate ambient proxy environment variables so loopback traffic is direct
+    for var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+
+    # Raw TCP listener to verify blocked ftp:// redirects never initiate a connection
+    tcp_hits = []
+    tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tcp_sock.bind(("127.0.0.1", 0))
+    tcp_sock.listen(5)
+    tcp_sock.settimeout(0.2)
+    tcp_port = tcp_sock.getsockname()[1]
+    stop_tcp = threading.Event()
+
+    def _accept_loop():
+        while not stop_tcp.is_set():
+            try:
+                conn, _ = tcp_sock.accept()
+                tcp_hits.append(True)
+                conn.close()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    tcp_thread = threading.Thread(target=_accept_loop, daemon=True)
+    tcp_thread.start()
+
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/to-ftp":
+                self.send_response(302)
+                self.send_header("Location", f"ftp://127.0.0.1:{tcp_port}/secret.pdf")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif self.path == "/to-untrusted":
+                self.send_response(302)
+                self.send_header("Location", "http://evil.invalid/bounce")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif self.path == "/to-local":
+                self.send_response(302)
+                self.send_header("Location", "/portal")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif self.path == "/portal":
+                body = b'<a href="/downloads/PDL/NE_PDL-20260915.pdf">Sept</a>'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    server.daemon_threads = True
+    port = server.server_address[1]
+    http_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    http_thread.start()
+
+    try:
+        # 1. Redirect to ftp:// is rejected BEFORE connecting to the target port
+        with pytest.raises(ValueError, match="Invalid URL scheme"):
+            extractor._fetch_url_bytes(
+                f"http://127.0.0.1:{port}/to-ftp",
+                max_bytes=1024,
+                timeout=5,
+            )
+        assert tcp_hits == []
+
+        # 2. Cross-host redirect is rejected BEFORE connecting to the untrusted host
+        with pytest.raises(ValueError, match="Untrusted host"):
+            resolve_latest_pdl_url(f"http://127.0.0.1:{port}/to-untrusted")
+
+        # 3. Same-host relative redirect succeeds
+        url, date_str = resolve_latest_pdl_url(f"http://127.0.0.1:{port}/to-local")
+        assert url == f"http://127.0.0.1:{port}/downloads/PDL/NE_PDL-20260915.pdf"
+        assert date_str == "20260915"
+    finally:
+        server.shutdown()
+        server.server_close()
+        stop_tcp.set()
+        tcp_sock.close()
+        http_thread.join(timeout=2)
+        tcp_thread.join(timeout=2)
 
 
 def test_extract_source_path_https_and_bounded_pdf(sample_pdf_path, monkeypatch):
@@ -467,9 +563,9 @@ def test_extract_source_path_https_and_bounded_pdf(sample_pdf_path, monkeypatch)
     # Uppercase HTTPS:// is treated as HTTP URL and respects bounded size limit
     sample_bytes = Path(sample_pdf_path).read_bytes()
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
-        lambda req, timeout=30: _FakeHTTPResponse(sample_bytes, req.full_url),
+        urllib.request.OpenerDirector,
+        "open",
+        lambda self, req, timeout=30: _FakeHTTPResponse(sample_bytes, req.full_url),
     )
     df_https = extract_pdl_redline("HTTPS://nebraska.fhsc.com/downloads/PDL/NE_PDL-20260803.pdf")
     assert len(df_https) == 8

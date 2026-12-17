@@ -129,6 +129,22 @@ def _read_bounded(resp: Any, max_bytes: int) -> bytes:
     return bytes(buf)
 
 
+class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every redirect hop before urllib follows it."""
+
+    def __init__(self, allowed_hosts: Optional[Set[str]] = None) -> None:
+        self._allowed_hosts = allowed_hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            validated = _validate_http_url(newurl, allowed_hosts=self._allowed_hosts)
+        except ValueError:
+            if fp is not None:
+                fp.close()
+            raise
+        return super().redirect_request(req, fp, code, msg, headers, validated)
+
+
 def _fetch_url_bytes(
     url: str,
     *,
@@ -136,9 +152,11 @@ def _fetch_url_bytes(
     timeout: int,
     allowed_hosts: Optional[Set[str]] = None,
 ) -> bytes:
-    """Fetch an HTTP(S) URL with redirect validation and a strict byte limit."""
-    req = urllib.request.Request(url, headers=_HTTP_HEADERS)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    """Fetch an HTTP(S) URL with per-hop redirect validation and a strict byte limit."""
+    validated_url = _validate_http_url(url, allowed_hosts=allowed_hosts)
+    req = urllib.request.Request(validated_url, headers=_HTTP_HEADERS)
+    opener = urllib.request.build_opener(_ValidatingRedirectHandler(allowed_hosts))
+    with opener.open(req, timeout=timeout) as resp:
         final_url = resp.geturl() if hasattr(resp, "geturl") else None
         if final_url:
             _validate_http_url(final_url, allowed_hosts=allowed_hosts)
