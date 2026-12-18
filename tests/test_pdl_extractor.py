@@ -2,6 +2,7 @@
 Unit and Integration Tests for Nebraska Medicaid PDL Redline Skill
 """
 
+import http.client
 import http.server
 import io
 import os
@@ -255,10 +256,49 @@ def test_page_filtering(sample_pdf_path):
     assert len(df_p2) == 4
     assert all(df_p2["Page Number"] == 2)
 
+    # One-shot generator / iterator must not be exhausted by validation
+    df_gen = extract_pdl_redline(sample_pdf_path, pages=(p for p in [2]))
+    assert len(df_gen) == 4
+    assert all(df_gen["Page Number"] == 2)
+
     with pytest.raises(ValueError):
         extract_pdl_redline(sample_pdf_path, pages=[])
     with pytest.raises(ValueError):
         extract_pdl_redline(sample_pdf_path, pages=[999])
+    with pytest.raises(TypeError):
+        extract_pdl_redline(sample_pdf_path, pages=b"2")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        extract_pdl_redline(sample_pdf_path, pages="2")  # type: ignore[arg-type]
+
+
+def test_color_cache_does_not_alias_bool_and_float_tuples():
+    class _StubPage:
+        def __init__(self, chars):
+            self.chars = chars
+
+    header_chars = [
+        {"text": ch, "x0": 40.0 + i * 6.0, "x1": 46.0 + i * 6.0, "top": 140.0, "bottom": 150.0, "doctop": 140.0, "y0": 642.0, "size": 9.0, "upright": True, "direction": "ltr", "non_stroking_color": (0.0, 0.0, 0.0)}
+        for i, ch in enumerate("Preferred Agents")
+    ] + [
+        {"text": ch, "x0": 226.0 + i * 6.0, "x1": 232.0 + i * 6.0, "top": 140.0, "bottom": 150.0, "doctop": 140.0, "y0": 642.0, "size": 9.0, "upright": True, "direction": "ltr", "non_stroking_color": (0.0, 0.0, 0.0)}
+        for i, ch in enumerate("Non-Preferred Agents")
+    ]
+    bool_chars = [
+        {"text": ch, "x0": 40.0 + i * 6.0, "x1": 46.0 + i * 6.0, "top": 200.0, "bottom": 210.0, "y0": 582.0, "size": 9.5, "non_stroking_color": (True, False, False)}
+        for i, ch in enumerate("FAKEBOOL TAB")
+    ]
+    red_chars = [
+        {"text": ch, "x0": 40.0 + i * 6.0, "x1": 46.0 + i * 6.0, "top": 220.0, "bottom": 230.0, "y0": 562.0, "size": 9.5, "non_stroking_color": (1.0, 0.0, 0.0)}
+        for i, ch in enumerate("REALRED TAB")
+    ]
+
+    # Boolean tuple seen BEFORE real red tuple must not poison cache for (1.0, 0.0, 0.0)
+    recs_bool_first = extractor.extract_red_drugs_from_page(_StubPage(header_chars + bool_chars + red_chars), 1)
+    assert [r["Drug Name"] for r in recs_bool_first] == ["REALRED TAB"]
+
+    # Real red tuple seen BEFORE boolean tuple must not classify (True, False, False) as red
+    recs_red_first = extractor.extract_red_drugs_from_page(_StubPage(header_chars + red_chars + bool_chars), 1)
+    assert [r["Drug Name"] for r in recs_red_first] == ["REALRED TAB"]
 
 
 def test_column_separation_and_interleaved_wraps(tmp_path):
@@ -454,6 +494,55 @@ def test_resolve_latest_pdl_url_ssrf_and_bounded_reads(monkeypatch):
         resolve_latest_pdl_url()
 
 
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://example.com:99999/a.pdf",
+        "http://example.com:abc/a.pdf",
+        "http://example.com:0/a.pdf",
+        "http://example.com/a\r\nb.pdf",
+        "http://example.com/a\x00b.pdf",
+        "http://example.com/my file.pdf",
+    ],
+)
+def test_validate_http_url_rejects_invalid_ports_and_control_chars(bad_url, monkeypatch):
+    def fail_if_called(self, req, timeout=15):
+        raise AssertionError("opener.open must not be called for malformed URLs")
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fail_if_called)
+    with pytest.raises(ValueError):
+        extractor._validate_http_url(bad_url)
+    with pytest.raises(ValueError):
+        resolve_latest_pdl_url(bad_url)
+
+
+def test_resolve_latest_pdl_url_http_exception_and_whitespace_href(monkeypatch):
+    def raise_incomplete(self, req, timeout=15):
+        raise http.client.IncompleteRead(b"partial")
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", raise_incomplete)
+
+    # Default portal falls back on HTTPException (e.g. IncompleteRead)
+    url, date_str = resolve_latest_pdl_url()
+    assert url == FALLBACK_PDL_URL
+    assert date_str is None
+
+    # Explicit override fails closed on HTTPException
+    with pytest.raises(http.client.IncompleteRead):
+        resolve_latest_pdl_url("https://nonexistent.invalid/portal")
+
+    # Leading whitespace inside href attribute is stripped before urljoin
+    html_ws = b'<a href=" /downloads/PDL/NE_PDL-20260915.pdf">Sept</a>'
+    monkeypatch.setattr(
+        urllib.request.OpenerDirector,
+        "open",
+        lambda self, req, timeout=15: _FakeHTTPResponse(html_ws, req.full_url),
+    )
+    url, date_str = resolve_latest_pdl_url()
+    assert url == "https://nebraska.fhsc.com/downloads/PDL/NE_PDL-20260915.pdf"
+    assert date_str == "20260915"
+
+
 def test_fetch_url_bytes_validates_redirects_before_following(monkeypatch):
     # Isolate ambient proxy environment variables so loopback traffic is direct
     for var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
@@ -589,6 +678,17 @@ def test_extract_source_path_https_and_bounded_pdf(sample_pdf_path, monkeypatch)
     assert len(created_temps) == 1
     assert not os.path.exists(created_temps[0])
 
+    # os.PathLike returning bytes is decoded as a filesystem path, not raw PDF bytes
+    class _BytesPath:
+        def __init__(self, p: str):
+            self._p = os.fsencode(p)
+
+        def __fspath__(self) -> bytes:
+            return self._p
+
+    df_bytes_path = extract_pdl_redline(_BytesPath(sample_pdf_path))
+    assert len(df_bytes_path) == 8
+
 
 # ----------------------------------------------------------------------
 # 8. CLI, Encoding & Test Runner Regression Tests
@@ -668,3 +768,75 @@ def test_run_tests_from_outside_repo_root(tmp_path):
     )
     assert res.returncode == 0, res.stdout + res.stderr
     assert "1 passed" in res.stdout
+
+
+def test_cli_corrupt_pdf_dir_output_atomic_write_and_symlink_guard(sample_pdf_path, tmp_path, monkeypatch):
+    script = str(REPO_ROOT / "scripts" / "extract_redline_pdl.py")
+
+    # Corrupt PDF exits cleanly with code 1 and no raw traceback
+    corrupt_pdf = tmp_path / "corrupt.pdf"
+    corrupt_pdf.write_bytes(b"not a pdf at all")
+    res_corrupt = subprocess.run(
+        [sys.executable, script, str(corrupt_pdf)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+    )
+    assert res_corrupt.returncode == 1
+    assert "Error:" in res_corrupt.stderr
+    assert "Traceback" not in res_corrupt.stderr
+
+    # Directory output target fails closed cleanly without traceback
+    out_dir = tmp_path / "existing_dir"
+    out_dir.mkdir()
+    res_dir = subprocess.run(
+        [sys.executable, script, sample_pdf_path, "-o", str(out_dir)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+    )
+    assert res_dir.returncode == 1
+    assert "Error writing output" in res_dir.stderr
+    assert "Traceback" not in res_dir.stderr
+
+    # Duplicate -o and --excel targeting the same .xlsx writes only once
+    dup_xlsx = tmp_path / "same.xlsx"
+    res_dup = subprocess.run(
+        [sys.executable, script, sample_pdf_path, "-o", str(dup_xlsx), "--excel", str(dup_xlsx)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+    )
+    assert res_dup.returncode == 0, res_dup.stderr
+    assert res_dup.stdout.count("Successfully saved") == 1
+    assert dup_xlsx.exists()
+
+    # Atomic write preserves existing file and removes temp file on write failure
+    existing_csv = tmp_path / "existing.csv"
+    existing_csv.write_text("original-sentinel\n", encoding="utf-8")
+    df = extract_pdl_redline(sample_pdf_path)
+
+    def fail_to_csv(self, path, *args, **kwargs):
+        Path(path).write_text("partial-corrupt", encoding="utf-8")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", fail_to_csv)
+    with pytest.raises(OSError, match="disk full"):
+        extractor._write_output(df, str(existing_csv))
+    assert existing_csv.read_text(encoding="utf-8") == "original-sentinel\n"
+    assert not list(tmp_path.glob(".pdl_tmp_*"))
+
+    # Symlink pointing to input PDF is blocked by the overwrite guard
+    link_out = tmp_path / "link_to_input.csv"
+    try:
+        os.symlink(sample_pdf_path, link_out)
+    except (OSError, NotImplementedError):
+        return
+    res_link = subprocess.run(
+        [sys.executable, script, sample_pdf_path, "-o", str(link_out)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+    )
+    assert res_link.returncode != 0
+    assert "cannot overwrite input file" in res_link.stderr

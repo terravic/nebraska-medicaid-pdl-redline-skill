@@ -11,6 +11,7 @@ Includes automatic discovery to find the newest monthly release dynamically.
 
 import argparse
 from contextlib import contextmanager
+import http.client
 import math
 import os
 import re
@@ -18,11 +19,12 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 from urllib.parse import urljoin, urlparse
 
 import pandas as pd
 import pdfplumber
+from pdfplumber.utils.exceptions import PdfminerException
 
 # Official Nebraska DHHS PDL Portal URL
 NEBRASKA_PDL_LISTINGS_URL = "https://nebraska.fhsc.com/PDL/PDLlistings.asp"
@@ -100,9 +102,14 @@ def _validate_http_url(url: str, allowed_hosts: Optional[Set[str]] = None) -> st
     if not isinstance(url, str):
         raise ValueError(f"URL must be a string: {url!r}")
     cleaned = url.strip()
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"URL contains control characters or whitespace: {url!r}")
     parsed = urlparse(cleaned)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"Invalid URL scheme/host: {url!r}")
+    port = parsed.port
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port in URL: {url!r}")
     if allowed_hosts is not None and parsed.hostname.lower() not in allowed_hosts:
         raise ValueError(f"Untrusted host in URL: {url!r}")
     return cleaned
@@ -190,11 +197,11 @@ def resolve_latest_pdl_url(
         if matches:
             latest_href, latest_date = max(matches, key=lambda m: int(m[1]))
             latest_url = _validate_http_url(
-                urljoin(validated_portal, latest_href),
+                urljoin(validated_portal, latest_href.strip()),
                 allowed_hosts=allowed_hosts,
             )
             return latest_url, latest_date
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
         if not is_default_portal:
             raise
         _log_stderr(f"Notice: Dynamic portal resolution encountered: {e}. Using fallback URL.")
@@ -465,12 +472,16 @@ def extract_red_drugs_from_page(
         if not (top_margin <= c["top"] <= bottom_margin):
             continue
         color = c.get("non_stroking_color")
-        try:
-            is_red = color_cache[color]
-        except KeyError:
-            is_red = color_checker(color)
-            color_cache[color] = is_red
-        except TypeError:
+        # Avoid dict key aliasing between bool and int/float (e.g. (True, False, False) == (1.0, 0.0, 0.0))
+        if type(color) is tuple and not any(type(v) is bool for v in color):
+            try:
+                is_red = color_cache[color]
+            except KeyError:
+                is_red = color_checker(color)
+                color_cache[color] = is_red
+            except TypeError:
+                is_red = color_checker(color)
+        else:
             is_red = color_checker(color)
         if is_red:
             red_chars.append(c)
@@ -551,7 +562,7 @@ def _materialize_pdf_source(
 ) -> Iterator[str]:
     """Resolve a path, URL, 'latest', or raw bytes into a local PDF path and clean up temp files."""
     if isinstance(source, os.PathLike):
-        source = os.fspath(source)
+        source = os.fsdecode(source)
 
     if source is None or (isinstance(source, str) and source.strip().lower() == "latest"):
         _log_stderr("Checking Nebraska DHHS portal for the latest monthly PDL release...")
@@ -582,7 +593,12 @@ def _materialize_pdf_source(
 
     fd, temp_file = tempfile.mkstemp(suffix=".pdf")
     try:
-        with os.fdopen(fd, "wb") as f:
+        try:
+            f = os.fdopen(fd, "wb")
+        except Exception:
+            os.close(fd)
+            raise
+        with f:
             f.write(payload)
         payload = None
         yield temp_file
@@ -595,7 +611,7 @@ def _materialize_pdf_source(
 
 def extract_pdl_redline(
     source: Optional[Union[str, os.PathLike, bytes]] = None,
-    pages: Optional[List[int]] = None,
+    pages: Optional[Iterable[int]] = None,
     top_margin: float = DEFAULT_TOP_MARGIN,
     bottom_margin: float = DEFAULT_BOTTOM_MARGIN,
     pref_max_x: float = DEFAULT_PREF_MAX_X,
@@ -612,11 +628,15 @@ def extract_pdl_redline(
       - Reason Code / Suffix
       - Column Category
     """
+    page_list: Optional[List[int]] = None
     if pages is not None:
-        if not pages:
+        if isinstance(pages, (str, bytes)):
+            raise TypeError("pages must be an iterable of 1-indexed page numbers, not str or bytes")
+        page_list = list(pages)
+        if not page_list:
             raise ValueError("pages must be a non-empty list of 1-indexed page numbers")
         invalid_pages = [
-            p for p in pages
+            p for p in page_list
             if isinstance(p, bool) or not isinstance(p, int) or not (1 <= p <= MAX_PAGE_NUMBER)
         ]
         if invalid_pages:
@@ -626,15 +646,15 @@ def extract_pdl_redline(
     with _materialize_pdf_source(source) as file_path:
         with pdfplumber.open(file_path) as pdf:
             total_pages = len(pdf.pages)
-            if pages is None:
+            if page_list is None:
                 page_indices: Union[range, List[int]] = range(total_pages)
             else:
-                out_of_range = [p for p in pages if p > total_pages]
+                out_of_range = [p for p in page_list if p > total_pages]
                 if out_of_range:
                     raise ValueError(
                         f"Requested page(s) out of range for {total_pages}-page PDF: {out_of_range}"
                     )
-                page_indices = [p - 1 for p in pages]
+                page_indices = [p - 1 for p in page_list]
 
             for page_idx in page_indices:
                 page = pdf.pages[page_idx]
@@ -693,12 +713,33 @@ def _print_summary(df: pd.DataFrame) -> None:
 
 
 def _write_output(df: pd.DataFrame, path: str) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    if path.lower().endswith(".xlsx"):
-        df.to_excel(path, index=False, engine="openpyxl")
+    abs_path = os.path.abspath(path)
+    if os.path.isdir(abs_path):
+        raise IsADirectoryError(f"Output path is a directory: {path}")
+    parent_dir = os.path.dirname(abs_path)
+    os.makedirs(parent_dir, exist_ok=True)
+    is_excel = path.lower().endswith(".xlsx")
+    fd, tmp_path = tempfile.mkstemp(
+        dir=parent_dir,
+        prefix=".pdl_tmp_",
+        suffix=".xlsx" if is_excel else ".csv",
+    )
+    os.close(fd)
+    try:
+        if is_excel:
+            df.to_excel(tmp_path, index=False, engine="openpyxl")
+        else:
+            df.to_csv(tmp_path, index=False, encoding="utf-8")
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    if is_excel:
         print(f"Successfully saved {len(df)} records to Excel: {path}")
     else:
-        df.to_csv(path, index=False)
         print(f"Successfully saved {len(df)} records to CSV: {path}")
 
 
@@ -764,14 +805,14 @@ def main():
             parser.error("--excel path must end with .xlsx")
 
     if input_arg.lower() != "latest" and not _is_uri(input_arg):
-        input_abs = os.path.normcase(os.path.abspath(input_arg))
+        input_real = os.path.normcase(os.path.realpath(input_arg))
         for target in (output_path, excel_path):
-            if target and os.path.normcase(os.path.abspath(target)) == input_abs:
+            if target and os.path.normcase(os.path.realpath(target)) == input_real:
                 parser.error(f"Output path cannot overwrite input file: {target}")
 
     try:
         df = extract_pdl_redline(input_arg, pages=pages)
-    except (ValueError, TypeError, OSError) as e:
+    except (ValueError, TypeError, OSError, http.client.HTTPException, PdfminerException) as e:
         _log_stderr(f"Error: {e}")
         sys.exit(1)
 
@@ -780,9 +821,22 @@ def main():
     if args.summary:
         _print_summary(df)
 
-    targets = [path for path in (output_path, excel_path) if path is not None]
+    targets: List[str] = []
+    seen_targets: Set[str] = set()
+    for path in (output_path, excel_path):
+        if path is None:
+            continue
+        canonical = os.path.normcase(os.path.realpath(path))
+        if canonical not in seen_targets:
+            seen_targets.add(canonical)
+            targets.append(path)
+
     for path in targets:
-        _write_output(df, path)
+        try:
+            _write_output(df, path)
+        except (OSError, ValueError) as e:
+            _log_stderr(f"Error writing output '{path}': {e}")
+            sys.exit(1)
 
     if not targets:
         if df.empty:
