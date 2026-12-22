@@ -5,6 +5,8 @@ Unit and Integration Tests for Nebraska Medicaid PDL Redline Skill
 import http.client
 import http.server
 import io
+import ipaddress
+import itertools
 import os
 from pathlib import Path
 import socket
@@ -160,6 +162,36 @@ def test_parse_line_characters_space_separated_and_embedded_superscripts():
     assert suffix is None
 
 
+def test_parse_line_characters_repeated_sup_base_sup_transitions():
+    # Multiple superscript runs separated by base text without intervening whitespace
+    name, suffix = parse_line_characters(
+        _make_line_chars(("drugA", False), ("NR", True), ("TAB", False), ("QL", True))
+    )
+    assert name == "drugA TAB"
+    assert suffix == "NR, QL"
+
+    # Intervening leading whitespace on the middle base run
+    name, suffix = parse_line_characters(
+        _make_line_chars(("drugA", False), ("NR", True), (" TAB", False), ("QL", True))
+    )
+    assert name == "drugA TAB"
+    assert suffix == "NR, QL"
+
+    # Intervening trailing whitespace before the second superscript run
+    name, suffix = parse_line_characters(
+        _make_line_chars(("drugA", False), ("NR", True), ("TAB ", False), ("QL", True))
+    )
+    assert name == "drugA TAB"
+    assert suffix == "NR, QL"
+
+    # Leading superscript followed by base text and another superscript
+    name, suffix = parse_line_characters(
+        _make_line_chars(("AL", True), ("drugA", False), ("QL", True))
+    )
+    assert name == "drugA"
+    assert suffix == "AL, QL"
+
+
 # ----------------------------------------------------------------------
 # 4. Line Clustering Unit Tests
 # ----------------------------------------------------------------------
@@ -269,6 +301,31 @@ def test_page_filtering(sample_pdf_path):
         extract_pdl_redline(sample_pdf_path, pages=b"2")  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         extract_pdl_redline(sample_pdf_path, pages="2")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        extract_pdl_redline(sample_pdf_path, pages=bytearray(b"2"))  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        extract_pdl_redline(sample_pdf_path, pages=memoryview(b"2"))  # type: ignore[arg-type]
+
+
+def test_page_filtering_dedup_and_bounds(sample_pdf_path, monkeypatch):
+    # Duplicate pages are deduplicated while preserving order and without duplicating output rows
+    df_dup = extract_pdl_redline(sample_pdf_path, pages=[3, 2, 3, 2])
+    assert df_dup["Page Number"].tolist() == [3, 3, 3, 3, 2, 2, 2, 2]
+
+    # Infinite / oversized iterables are rejected lazily without exhausting memory
+    monkeypatch.setattr(extractor, "MAX_PAGE_NUMBER", 2)
+    with pytest.raises(ValueError, match="maximum allowed length"):
+        extractor._normalize_pages(itertools.repeat(1))
+    with pytest.raises(ValueError, match="Invalid page number"):
+        extractor._normalize_pages(itertools.chain([0], itertools.repeat(1)))
+
+    # PDF page count limit is enforced when pages is None (sample PDF has 3 pages > 2)
+    with pytest.raises(ValueError, match="exceeding maximum allowed limit"):
+        extract_pdl_redline(sample_pdf_path)
+
+    # Explicit subset within MAX_PAGE_NUMBER still works
+    df_sub = extract_pdl_redline(sample_pdf_path, pages=[2])
+    assert len(df_sub) == 4
 
 
 def test_color_cache_does_not_alias_bool_and_float_tuples():
@@ -292,13 +349,78 @@ def test_color_cache_does_not_alias_bool_and_float_tuples():
         for i, ch in enumerate("REALRED TAB")
     ]
 
-    # Boolean tuple seen BEFORE real red tuple must not poison cache for (1.0, 0.0, 0.0)
+    int_red_chars = [
+        {"text": ch, "x0": 40.0 + i * 6.0, "x1": 46.0 + i * 6.0, "top": 240.0, "bottom": 250.0, "y0": 542.0, "size": 9.5, "non_stroking_color": (1, 0, 0)}
+        for i, ch in enumerate("INTRED TAB")
+    ]
+
+    # Boolean tuple seen BEFORE real red float tuple must not poison cache for (1.0, 0.0, 0.0)
+    extractor._is_red_color_tuple.cache_clear()
     recs_bool_first = extractor.extract_red_drugs_from_page(_StubPage(header_chars + bool_chars + red_chars), 1)
     assert [r["Drug Name"] for r in recs_bool_first] == ["REALRED TAB"]
 
-    # Real red tuple seen BEFORE boolean tuple must not classify (True, False, False) as red
+    # Real red float tuple seen BEFORE boolean tuple must not classify (True, False, False) as red
+    extractor._is_red_color_tuple.cache_clear()
     recs_red_first = extractor.extract_red_drugs_from_page(_StubPage(header_chars + red_chars + bool_chars), 1)
     assert [r["Drug Name"] for r in recs_red_first] == ["REALRED TAB"]
+
+    # Boolean vs integer tuples must also not alias under cold-cache orderings
+    extractor._is_red_color_tuple.cache_clear()
+    recs_bool_int = extractor.extract_red_drugs_from_page(_StubPage(header_chars + bool_chars + int_red_chars), 1)
+    assert [r["Drug Name"] for r in recs_bool_int] == ["INTRED TAB"]
+
+    extractor._is_red_color_tuple.cache_clear()
+    recs_int_bool = extractor.extract_red_drugs_from_page(_StubPage(header_chars + int_red_chars + bool_chars), 1)
+    assert [r["Drug Name"] for r in recs_int_bool] == ["INTRED TAB"]
+
+
+def test_color_checker_custom_cache_and_unhashable_tuples():
+    class _StubPage:
+        def __init__(self, chars):
+            self.chars = chars
+
+    header_chars = [
+        {"text": ch, "x0": 40.0 + i * 6.0, "x1": 46.0 + i * 6.0, "top": 140.0, "bottom": 150.0, "doctop": 140.0, "y0": 642.0, "size": 9.0, "upright": True, "direction": "ltr", "non_stroking_color": (0.0, 0.0, 0.0)}
+        for i, ch in enumerate("Preferred Agents")
+    ] + [
+        {"text": ch, "x0": 226.0 + i * 6.0, "x1": 232.0 + i * 6.0, "top": 140.0, "bottom": 150.0, "doctop": 140.0, "y0": 642.0, "size": 9.0, "upright": True, "direction": "ltr", "non_stroking_color": (0.0, 0.0, 0.0)}
+        for i, ch in enumerate("Non-Preferred Agents")
+    ]
+    unhashable_chars = [
+        {"text": ch, "x0": 40.0 + i * 6.0, "x1": 46.0 + i * 6.0, "top": 200.0, "bottom": 210.0, "y0": 582.0, "size": 9.5, "non_stroking_color": ([1.0], 0.0, 0.0)}
+        for i, ch in enumerate("BADCOLOR TAB")
+    ]
+    blue_chars = [
+        {"text": ch, "x0": 40.0 + i * 6.0, "x1": 46.0 + i * 6.0, "top": 220.0, "bottom": 230.0, "y0": 562.0, "size": 9.5, "non_stroking_color": (0.0, 0.0, 1.0)}
+        for i, ch in enumerate("BLUEDRUG TAB")
+    ]
+    red_chars = [
+        {"text": ch, "x0": 40.0 + i * 6.0, "x1": 46.0 + i * 6.0, "top": 240.0, "bottom": 250.0, "y0": 542.0, "size": 9.5, "non_stroking_color": (1.0, 0.0, 0.0)}
+        for i, ch in enumerate("REDDRUG TAB")
+    ]
+
+    # Default checker safely falls back on unhashable tuple elements without raising TypeError
+    recs_default = extractor.extract_red_drugs_from_page(
+        _StubPage(header_chars + unhashable_chars + red_chars), 1
+    )
+    assert [r["Drug Name"] for r in recs_default] == ["REDDRUG TAB"]
+
+    # Custom color_checker caches hashable tuples and still handles unhashable tuples
+    calls = []
+
+    def custom_blue_checker(color):
+        calls.append(color)
+        return color == (0.0, 0.0, 1.0)
+
+    recs_custom = extractor.extract_red_drugs_from_page(
+        _StubPage(header_chars + unhashable_chars + blue_chars),
+        1,
+        color_checker=custom_blue_checker,
+    )
+    assert [r["Drug Name"] for r in recs_custom] == ["BLUEDRUG TAB"]
+    # (0.0, 0.0, 1.0) appeared across 12 chars of "BLUEDRUG TAB" but must be evaluated only once
+    assert calls.count((0.0, 0.0, 1.0)) == 1
+    assert calls.count(([1.0], 0.0, 0.0)) == len(unhashable_chars)
 
 
 def test_column_separation_and_interleaved_wraps(tmp_path):
@@ -543,6 +665,298 @@ def test_resolve_latest_pdl_url_http_exception_and_whitespace_href(monkeypatch):
     assert date_str == "20260915"
 
 
+def test_pdl_link_parser_html_edge_cases_and_smuggling_defense(monkeypatch):
+    # Comments, scripts, non-<a> tags, duplicate hrefs, query/fragment smuggling,
+    # non-boundary filenames, non-ASCII digits, and malformed URLs must all be ignored
+    # in favor of legitimate anchor tags (including uppercase/unquoted/single-quoted/entity hrefs).
+    html = (
+        '<!-- <a href="/downloads/PDL/NE_PDL-20991231.pdf">Comment</a> -->'
+        '<script>var u = "<a href=\\"/downloads/PDL/NE_PDL-20991230.pdf\\">";</script>'
+        '<link href="/downloads/PDL/NE_PDL-20991229.pdf">'
+        '<a href="/redirect?to=http://evil.example/x.pdf#NE_PDL-20991228.pdf">Frag</a>'
+        '<a href="/search?q=NE_PDL-20991227.pdf">Query</a>'
+        '<a href="/downloads/PDL/NE_PDL-20991226.pdf;param=1">Param</a>'
+        '<a href="/downloads/PDL/fakeNE_PDL-20991225.pdf">Prefix</a>'
+        '<a href="/downloads/PDL/NE_PDL-\u0669\u0669\u0669\u0669\u0669\u0669\u0669\u0669.pdf">ArabicDigits</a>'
+        '<a href="http://[::1">BrokenIPv6</a>'
+        '<a href="" href="/downloads/PDL/NE_PDL-20991224.pdf">EmptyFirstHref</a>'
+        '<a href="/downloads/PDL/NE_PDL-20260701.pdf" href="/downloads/PDL/NE_PDL-20991223.pdf">DupHref</a>'
+        "<a href=' /downloads/PDL/NE_PDL-20260801.pdf '>SingleQuoted</a>"
+        '<a href=/downloads/PDL/NE_PDL-20260815.pdf>Unquoted</a>'
+        '<A HREF="/downloads/PDL/NE&#95;PDL-20260920.pdf ">EntityAndUpper</A>'
+    ).encode("utf-8")
+    monkeypatch.setattr(
+        urllib.request.OpenerDirector,
+        "open",
+        lambda self, req, timeout=15: _FakeHTTPResponse(html, req.full_url),
+    )
+    url, date_str = resolve_latest_pdl_url()
+    assert url == "https://nebraska.fhsc.com/downloads/PDL/NE_PDL-20260920.pdf"
+    assert date_str == "20260920"
+
+    # Empty-links HTML falls back on default portal, fails closed on custom portal
+    monkeypatch.setattr(
+        urllib.request.OpenerDirector,
+        "open",
+        lambda self, req, timeout=15: _FakeHTTPResponse(b"<html><body>No links</body></html>", req.full_url),
+    )
+    assert resolve_latest_pdl_url() == (FALLBACK_PDL_URL, None)
+    with pytest.raises(ValueError, match="No NE_PDL PDF links found"):
+        resolve_latest_pdl_url("https://custom.example/portal")
+
+
+def test_resolve_latest_pdl_url_rejects_https_downgrade_and_port_change(monkeypatch):
+    # Same-host HTTP downgrade from HTTPS portal must be rejected
+    downgrade_html = b'<a href="http://nebraska.fhsc.com/downloads/PDL/NE_PDL-20260915.pdf">HTTP</a>'
+    monkeypatch.setattr(
+        urllib.request.OpenerDirector,
+        "open",
+        lambda self, req, timeout=15: _FakeHTTPResponse(downgrade_html, req.full_url),
+    )
+    with pytest.raises(ValueError, match="Disallowed URL scheme"):
+        resolve_latest_pdl_url()
+
+    # Same-host unexpected port on scraped link must be rejected
+    bad_port_html = b'<a href="https://nebraska.fhsc.com:8080/downloads/PDL/NE_PDL-20260915.pdf">Port</a>'
+    monkeypatch.setattr(
+        urllib.request.OpenerDirector,
+        "open",
+        lambda self, req, timeout=15: _FakeHTTPResponse(bad_port_html, req.full_url),
+    )
+    with pytest.raises(ValueError, match="Disallowed port"):
+        resolve_latest_pdl_url()
+
+
+def test_redirect_handler_blocks_https_downgrade_and_port_switch():
+    handler = extractor._ValidatingRedirectHandler(
+        allowed_hosts={"nebraska.fhsc.com"},
+        allowed_schemes={"https"},
+        allowed_ports={443},
+        allow_private_ips=False,
+    )
+    req = urllib.request.Request("https://nebraska.fhsc.com/downloads/PDL/NE_PDL-20260803.pdf")
+
+    with pytest.raises(ValueError, match="Disallowed URL scheme"):
+        handler.redirect_request(
+            req, None, 302, "Found", {}, "http://nebraska.fhsc.com/downloads/PDL/NE_PDL-20260803.pdf"
+        )
+    with pytest.raises(ValueError, match="Disallowed port"):
+        handler.redirect_request(
+            req, None, 302, "Found", {}, "https://nebraska.fhsc.com:8443/downloads/PDL/NE_PDL-20260803.pdf"
+        )
+    with pytest.raises(ValueError, match="Untrusted host"):
+        handler.redirect_request(
+            req, None, 302, "Found", {}, "https://evil.example/downloads/PDL/NE_PDL-20260803.pdf"
+        )
+
+    # Even when handler starts with allowed_schemes=None, an HTTPS request cannot downgrade to HTTP
+    permissive = extractor._ValidatingRedirectHandler()
+    with pytest.raises(ValueError, match="Disallowed URL scheme"):
+        permissive.redirect_request(
+            req, None, 302, "Found", {}, "http://nebraska.fhsc.com/downloads/PDL/NE_PDL-20260803.pdf"
+        )
+
+
+def test_download_pdf_bytes_enforces_origin_pinning_and_ssrf_blocking(sample_pdf_path, monkeypatch):
+    # Literal private, loopback, link-local/metadata, NAT64, SIIT, site-local,
+    # localhost, and obfuscated IPv4 URLs fail closed
+    for ssrf_url in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1/secret.pdf",
+        "http://[::1]/secret.pdf",
+        "http://[::ffff:127.0.0.1]/secret.pdf",
+        "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+        "http://[64:ff9b::127.0.0.1]/secret.pdf",
+        "http://[64:ff9b::10.0.0.1]/internal.pdf",
+        "http://[64:ff9b:1::10.0.0.1]/internal.pdf",
+        "http://[::ffff:0:127.0.0.1]/secret.pdf",
+        "http://[fec0::1]/internal.pdf",
+        "http://10.0.0.1/internal.pdf",
+        "http://localhost/internal.pdf",
+        "http://2130706433/secret.pdf",
+        "http://0x7f000001/secret.pdf",
+    ]:
+        with pytest.raises(ValueError, match="Blocked non-public"):
+            extractor._download_pdf_bytes(ssrf_url)
+        with pytest.raises(ValueError, match="Blocked non-public"):
+            resolve_latest_pdl_url(ssrf_url)
+
+    # Public NAT64 well-known prefix embedding a public IPv4 remains allowed;
+    # local-use NAT64, SIIT, and site-local IPv6 are always rejected
+    assert extractor._is_public_ip(ipaddress.ip_address("64:ff9b::93.184.216.34")) is True
+    assert extractor._is_public_ip(ipaddress.ip_address("64:ff9b:1::93.184.216.34")) is False
+    assert extractor._is_public_ip(ipaddress.ip_address("::ffff:0:93.184.216.34")) is False
+    assert extractor._is_public_ip(ipaddress.ip_address("fec0::1")) is False
+
+    # Validation and transport helpers fail closed (allow_private_ips=False) by default
+    with pytest.raises(ValueError, match="Blocked non-public"):
+        extractor._validate_http_url("http://127.0.0.1/pdl.pdf")
+    with pytest.raises(ValueError, match="Blocked non-public"):
+        extractor._fetch_url_bytes("http://127.0.0.1/pdl.pdf", max_bytes=1024, timeout=5)
+    with pytest.raises(ValueError, match="Blocked non-public"):
+        extractor._ValidatingRedirectHandler().redirect_request(
+            urllib.request.Request("http://example.com/start"),
+            None,
+            302,
+            "Found",
+            {},
+            "http://127.0.0.1/internal",
+        )
+
+    # Userinfo / embedded credentials are rejected without echoing secrets in error messages
+    for cred_url in [
+        "https://user:s3cr3t@nebraska.fhsc.com/pdl.pdf",
+        "https://user@nebraska.fhsc.com/pdl.pdf",
+        "https://@nebraska.fhsc.com/pdl.pdf",
+        "https://user:s3cr3t@nebraska.fhsc.com:99999/pdl.pdf",
+        "https://user:s3cr3t@nebraska.fhsc.com/a\nb.pdf",
+    ]:
+        with pytest.raises(ValueError) as exc_info:
+            extractor._validate_http_url(cred_url)
+        assert "s3cr3t" not in str(exc_info.value)
+
+    # DNS resolution returning private/metadata IP (or mixed public+private) is blocked before socket connect
+    def fake_getaddrinfo_private(host, port, family=0, type=0):
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port)),
+        ]
+
+    def fail_socket(*args, **kwargs):
+        raise AssertionError("socket.socket must not be created when DNS resolves to non-public IP")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo_private)
+    monkeypatch.setattr(socket, "socket", fail_socket)
+    with pytest.raises(ValueError, match="Blocked connection to non-public IP"):
+        extractor._create_public_connection(("rebind.example", 443), timeout=5)
+
+    # 'latest' download pins allowed_hosts/allowed_schemes/allowed_ports to the official portal origin
+    sample_bytes = Path(sample_pdf_path).read_bytes()
+    captured = {}
+
+    def fake_fetch(url, **kwargs):
+        captured["url"] = url
+        captured.update(kwargs)
+        return sample_bytes
+
+    monkeypatch.setattr(
+        extractor,
+        "resolve_latest_pdl_url",
+        lambda: ("https://nebraska.fhsc.com/downloads/PDL/NE_PDL-20260915.pdf", "20260915"),
+    )
+    monkeypatch.setattr(extractor, "_fetch_url_bytes", fake_fetch)
+
+    df = extract_pdl_redline("latest")
+    assert len(df) == 8
+    assert captured["allowed_hosts"] == {"nebraska.fhsc.com"}
+    assert captured["allowed_schemes"] == {"https"}
+    assert captured["allowed_ports"] == {443}
+    assert captured["allow_private_ips"] is False
+
+    # Explicit caller-supplied URL also pins redirects to its own host/scheme/port and blocks private IPs
+    captured.clear()
+    df_explicit = extract_pdl_redline("https://cdn.example.org:8443/pdl.pdf")
+    assert len(df_explicit) == 8
+    assert captured["allowed_hosts"] == {"cdn.example.org"}
+    assert captured["allowed_schemes"] == {"https"}
+    assert captured["allowed_ports"] == {8443}
+    assert captured["allow_private_ips"] is False
+
+
+def test_fetch_url_bytes_enforces_public_handlers_and_ignores_proxies(monkeypatch):
+    # Ambient proxy settings pointing to a public IP must NOT bypass public-IP enforcement
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.setenv(var, "http://93.184.216.34:8080")
+    for var in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(var, raising=False)
+
+    resolved_hosts = []
+
+    def fake_getaddrinfo(host, port, family=0, type=0):
+        resolved_hosts.append((host, port))
+        assert host != "93.184.216.34", "Opener attempted to connect to ambient proxy"
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port)),
+        ]
+
+    def fail_socket(*args, **kwargs):
+        raise AssertionError("socket.socket must not be created when DNS resolves to non-public IP")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(socket, "socket", fail_socket)
+
+    # Exercise both HTTP and HTTPS end-to-end through the real OpenerDirector
+    with pytest.raises(ValueError, match="Blocked connection to non-public IP"):
+        extractor._fetch_url_bytes(
+            "http://rebind.example/pdl.pdf", max_bytes=1024, timeout=5, allow_private_ips=False
+        )
+    with pytest.raises(ValueError, match="Blocked connection to non-public IP"):
+        extractor._fetch_url_bytes(
+            "https://rebind.example/pdl.pdf", max_bytes=1024, timeout=5, allow_private_ips=False
+        )
+    assert ("rebind.example", 80) in resolved_hosts
+    assert ("rebind.example", 443) in resolved_hosts
+
+    # Opener never registers ProxyHandler, FileHandler, FTPHandler, or DataHandler
+    opener = extractor._build_http_opener(
+        allowed_hosts=None, allowed_schemes=None, allowed_ports=None, allow_private_ips=False
+    )
+    disallowed_types = (
+        urllib.request.ProxyHandler,
+        urllib.request.FileHandler,
+        urllib.request.FTPHandler,
+        urllib.request.DataHandler,
+    )
+    assert not any(isinstance(h, disallowed_types) for h in opener.handlers)
+
+    # Direct HTTP CONNECT tunneling is disabled on public connection classes
+    with pytest.raises(ValueError, match="tunneling is disabled"):
+        extractor._PublicHTTPConnection("example.com").set_tunnel("169.254.169.254", 80)
+    with pytest.raises(ValueError, match="tunneling is disabled"):
+        extractor._PublicHTTPSConnection("example.com").set_tunnel("169.254.169.254", 443)
+
+
+def test_redirect_handler_closes_without_unbounded_body_read():
+    class _NoReadFP:
+        def __init__(self):
+            self.closed = False
+
+        def read(self, *args, **kwargs):
+            raise AssertionError("fp.read() must not be called on redirect responses")
+
+        def close(self):
+            self.closed = True
+
+    class _FakeParent:
+        def __init__(self):
+            self.opened_urls = []
+
+        def open(self, req, timeout=None):
+            self.opened_urls.append(req.full_url)
+            return _FakeHTTPResponse(b"ok", req.full_url)
+
+    handler = extractor._ValidatingRedirectHandler(
+        allowed_hosts={"nebraska.fhsc.com"},
+        allowed_schemes={"https"},
+        allowed_ports={443},
+        allow_private_ips=False,
+    )
+    parent = _FakeParent()
+    handler.add_parent(parent)
+
+    req = urllib.request.Request("https://nebraska.fhsc.com/start")
+    req.timeout = 5
+    fp = _NoReadFP()
+
+    resp = handler.http_error_302(
+        req, fp, 302, "Found", {"location": "/downloads/PDL/NE_PDL-20260915.pdf"}
+    )
+    assert fp.closed is True
+    assert parent.opened_urls == ["https://nebraska.fhsc.com/downloads/PDL/NE_PDL-20260915.pdf"]
+    assert resp.read() == b"ok"
+
+
 def test_fetch_url_bytes_validates_redirects_before_following(monkeypatch):
     # Isolate ambient proxy environment variables so loopback traffic is direct
     for var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
@@ -590,6 +1004,16 @@ def test_fetch_url_bytes_validates_redirects_before_following(monkeypatch):
                 self.send_header("Location", "/portal")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+            elif self.path == "/to-local-large-body":
+                junk = b"A" * 16384
+                self.send_response(302)
+                self.send_header("Location", "/portal")
+                self.send_header("Content-Length", str(len(junk)))
+                self.end_headers()
+                try:
+                    self.wfile.write(junk)
+                except OSError:
+                    pass
             elif self.path == "/portal":
                 body = b'<a href="/downloads/PDL/NE_PDL-20260915.pdf">Sept</a>'
                 self.send_response(200)
@@ -610,23 +1034,40 @@ def test_fetch_url_bytes_validates_redirects_before_following(monkeypatch):
     http_thread.start()
 
     try:
+        # 0. Loopback portal URL is blocked by default when allow_private_ips=False
+        with pytest.raises(ValueError, match="Blocked non-public"):
+            resolve_latest_pdl_url(f"http://127.0.0.1:{port}/portal")
+
         # 1. Redirect to ftp:// is rejected BEFORE connecting to the target port
         with pytest.raises(ValueError, match="Invalid URL scheme"):
             extractor._fetch_url_bytes(
                 f"http://127.0.0.1:{port}/to-ftp",
                 max_bytes=1024,
                 timeout=5,
+                allow_private_ips=True,
             )
         assert tcp_hits == []
 
         # 2. Cross-host redirect is rejected BEFORE connecting to the untrusted host
         with pytest.raises(ValueError, match="Untrusted host"):
-            resolve_latest_pdl_url(f"http://127.0.0.1:{port}/to-untrusted")
+            resolve_latest_pdl_url(
+                f"http://127.0.0.1:{port}/to-untrusted", allow_private_ips=True
+            )
 
-        # 3. Same-host relative redirect succeeds
-        url, date_str = resolve_latest_pdl_url(f"http://127.0.0.1:{port}/to-local")
+        # 3. Same-host relative redirect succeeds (including when redirect carries a large body)
+        url, date_str = resolve_latest_pdl_url(
+            f"http://127.0.0.1:{port}/to-local", allow_private_ips=True
+        )
         assert url == f"http://127.0.0.1:{port}/downloads/PDL/NE_PDL-20260915.pdf"
         assert date_str == "20260915"
+
+        body = extractor._fetch_url_bytes(
+            f"http://127.0.0.1:{port}/to-local-large-body",
+            max_bytes=1024,
+            timeout=5,
+            allow_private_ips=True,
+        )
+        assert b"NE_PDL-20260915.pdf" in body
     finally:
         server.shutdown()
         server.server_close()

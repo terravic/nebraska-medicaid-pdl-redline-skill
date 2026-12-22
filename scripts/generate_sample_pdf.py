@@ -6,6 +6,7 @@ and superscript reason codes used by Nebraska DHHS PDL publications.
 """
 
 import os
+from typing import Optional, Tuple
 
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
@@ -40,11 +41,58 @@ def _draw_table_header(c: canvas.Canvas, y: float) -> None:
     c.line(LEFT_X, y - 6, RIGHT_X, y - 6)
 
 
-def create_sample_pdl(output_path: str = "examples/sample_pdl.pdf"):
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    c = canvas.Canvas(output_path, pagesize=letter)
+def _draw_running_header(
+    c: canvas.Canvas,
+    section_title: str,
+    *,
+    red_highlights: bool = False,
+) -> None:
+    c.setFont("Helvetica-Bold", 10)
+    c.setFillColorRGB(*BLACK)
+    c.drawString(LEFT_X, 760, "Nebraska Medicaid Preferred Drug List with Prior Authorization Criteria")
+    c.setFont("Helvetica", 8)
+    if red_highlights:
+        c.drawString(LEFT_X, 748, "PDL Update August 3, 2026, ")
+        c.setFillColorRGB(*PURE_RED)
+        c.drawString(150, 748, "Highlights")
+        c.setFillColorRGB(*BLACK)
+        c.drawString(190, 748, "indicate change from previous posting")
+    else:
+        c.drawString(LEFT_X, 748, "PDL Update August 3, 2026, Highlights indicate change from previous posting")
 
-    # PAGE 1: COVER PAGE
+    c.setFont("Helvetica-Bold", 11)
+    c.setFillColorRGB(*BLACK)
+    c.drawString(LEFT_X, 715, section_title)
+    _draw_table_header(c, 690)
+
+
+def _draw_drug_entry(
+    c: canvas.Canvas,
+    x: float,
+    y: float,
+    prefix: str,
+    *,
+    suffix: Optional[str] = None,
+    trailing: str = "",
+    color: Tuple[float, float, float] = PURE_RED,
+) -> None:
+    """Draw a drug name with an optional superscript reason code and trailing text via PDFTextObject."""
+    c.setFillColorRGB(*color)
+    tx = c.beginText(x, y)
+    tx.setFont("Helvetica", 9.5)
+    tx.textOut(prefix)
+    if suffix:
+        tx.setFont("Helvetica", 6.5)
+        tx.setRise(3.5)
+        tx.textOut(suffix)
+        tx.setRise(0)
+        tx.setFont("Helvetica", 9.5)
+    if trailing:
+        tx.textOut(f" {trailing}")
+    c.drawText(tx)
+
+
+def _draw_cover_page(c: canvas.Canvas) -> None:
     c.setFont("Helvetica-Bold", 14)
     c.setFillColorRGB(*BLACK)
     c.drawString(LEFT_X, 740, "Nebraska Medicaid")
@@ -75,70 +123,35 @@ def create_sample_pdl(output_path: str = "examples/sample_pdl.pdf"):
     _draw_footer(c, 1)
     c.showPage()
 
-    # PAGE 2: ANALGESICS & ANTHELMINTICS TABLE
-    c.setFont("Helvetica-Bold", 10)
-    c.setFillColorRGB(*BLACK)
-    c.drawString(LEFT_X, 760, "Nebraska Medicaid Preferred Drug List with Prior Authorization Criteria")
-    c.setFont("Helvetica", 8)
-    c.drawString(LEFT_X, 748, "PDL Update August 3, 2026, ")
-    c.setFillColorRGB(*PURE_RED)
-    c.drawString(150, 748, "Highlights")
-    c.setFillColorRGB(*BLACK)
-    c.drawString(190, 748, "indicate change from previous posting")
 
-    c.setFont("Helvetica-Bold", 11)
-    c.setFillColorRGB(*BLACK)
-    c.drawString(LEFT_X, 715, "ANALGESICS, OPIOID SHORT-ACTING")
-    _draw_table_header(c, 690)
+def _draw_analgesics_page(c: canvas.Canvas) -> None:
+    _draw_running_header(c, "ANALGESICS, OPIOID SHORT-ACTING", red_highlights=True)
 
     # Row 1: Black Preferred / Black Non-Preferred / Criteria
     y = 668
-    c.setFont("Helvetica", 9.5)
-    c.setFillColorRGB(*BLACK)
-    c.drawString(LEFT_X, y, "amoxicillin CAP")
-    c.drawString(NONPREF_X, y, "tramadol ER TAB")
-    c.setFont("Helvetica", 6.5)
-    c.drawString(306, y + 3.5, "CL")
+    _draw_drug_entry(c, LEFT_X, y, "amoxicillin CAP", color=BLACK)
+    _draw_drug_entry(c, NONPREF_X, y, "tramadol ER TAB", suffix="CL", color=BLACK)
     c.setFont("Helvetica", 8)
+    c.setFillColorRGB(*BLACK)
     c.drawString(CRITERIA_X, y, "Trial of 2 preferred agents")
 
     # Row 2: RED Preferred Agent with single Suffix (buprenorphine PATCH^QL)
     y = 648
-    c.setFont("Helvetica", 9.5)
-    c.setFillColorRGB(*PURE_RED)
-    c.drawString(LEFT_X, y, "buprenorphine PATCH")
-    c.setFont("Helvetica", 6.5)
-    c.drawString(145, y + 3.5, "QL")
-
-    c.setFont("Helvetica", 9.5)
-    c.setFillColorRGB(*BLACK)
-    c.drawString(NONPREF_X, y, "oxycodone CR TAB")
+    _draw_drug_entry(c, LEFT_X, y, "buprenorphine PATCH", suffix="QL")
+    _draw_drug_entry(c, NONPREF_X, y, "oxycodone CR TAB", color=BLACK)
     c.setFont("Helvetica", 8)
+    c.setFillColorRGB(*BLACK)
     c.drawString(CRITERIA_X, y, "Max 30 days initial supply")
 
     # Row 3: Black Preferred / RED Non-Preferred with Suffix (tapentadol SOLN^NR)
     y = 628
-    c.setFont("Helvetica", 9.5)
-    c.setFillColorRGB(*BLACK)
-    c.drawString(LEFT_X, y, "cephalexin SUSP")
-
-    c.setFillColorRGB(*PURE_RED)
-    c.drawString(NONPREF_X, y, "tapentadol SOLN")
-    c.setFont("Helvetica", 6.5)
-    c.drawString(306, y + 3.5, "NR")
+    _draw_drug_entry(c, LEFT_X, y, "cephalexin SUSP", color=BLACK)
+    _draw_drug_entry(c, NONPREF_X, y, "tapentadol SOLN", suffix="NR")
 
     # Row 4: Black Preferred / RED Non-Preferred with Embedded Multi-Suffix (LIPFENDRA (enlicitide)^NR,QL TAB)
     y = 608
-    c.setFont("Helvetica", 9.5)
-    c.setFillColorRGB(*BLACK)
-    c.drawString(LEFT_X, y, "ibuprofen 800MG TAB")
-
-    c.setFillColorRGB(*PURE_RED)
-    c.drawString(NONPREF_X, y, "LIPFENDRA (enlicitide)")
-    c.setFont("Helvetica", 6.5)
-    c.drawString(331, y + 3.5, "NR,QL")
-    c.setFont("Helvetica", 9.5)
-    c.drawString(356, y, "TAB")
+    _draw_drug_entry(c, LEFT_X, y, "ibuprofen 800MG TAB", color=BLACK)
+    _draw_drug_entry(c, NONPREF_X, y, "LIPFENDRA (enlicitide)", suffix="NR,QL", trailing="TAB")
 
     c.setFont("Helvetica-Bold", 11)
     c.setFillColorRGB(*BLACK)
@@ -147,13 +160,8 @@ def create_sample_pdl(output_path: str = "examples/sample_pdl.pdf"):
 
     # Row 5: Black Preferred / RED Non-Preferred without Suffix (ALBENZA (albendazole))
     y = 528
-    c.setFont("Helvetica", 9.5)
-    c.setFillColorRGB(*BLACK)
-    c.drawString(LEFT_X, y, "ivermectin TAB")
-
-    c.setFillColorRGB(*PURE_RED)
-    c.drawString(NONPREF_X, y, "ALBENZA (albendazole)")
-
+    _draw_drug_entry(c, LEFT_X, y, "ivermectin TAB", color=BLACK)
+    _draw_drug_entry(c, NONPREF_X, y, "ALBENZA (albendazole)")
     c.setFont("Helvetica", 8)
     c.setFillColorRGB(*BLACK)
     c.drawString(CRITERIA_X, y, "Requires medical justification")
@@ -161,69 +169,40 @@ def create_sample_pdl(output_path: str = "examples/sample_pdl.pdf"):
     _draw_footer(c, 2)
     c.showPage()
 
-    # PAGE 3: ADVANCED CASES (MULTI-LINE, CONSECUTIVE RED, NOTES)
-    c.setFont("Helvetica-Bold", 10)
-    c.setFillColorRGB(*BLACK)
-    c.drawString(LEFT_X, 760, "Nebraska Medicaid Preferred Drug List with Prior Authorization Criteria")
-    c.setFont("Helvetica", 8)
-    c.drawString(LEFT_X, 748, "PDL Update August 3, 2026, Highlights indicate change from previous posting")
 
-    c.setFont("Helvetica-Bold", 11)
-    c.drawString(LEFT_X, 715, "ANTIDIABETICS & DERMATOLOGY")
-    _draw_table_header(c, 690)
+def _draw_advanced_cases_page(c: canvas.Canvas) -> None:
+    _draw_running_header(c, "ANTIDIABETICS & DERMATOLOGY", red_highlights=False)
 
     # Row 1-2: Multi-line Red Drug: AWIQLI (insulin icodec-abae) \n FLEXTOUCH PEN^NR
-    c.setFont("Helvetica", 9.5)
-    c.setFillColorRGB(*BLACK)
-    c.drawString(LEFT_X, 668, "metformin TAB")
-
-    c.setFillColorRGB(*PURE_RED)
-    c.drawString(NONPREF_X, 668, "AWIQLI (insulin icodec-abae)")
-    c.drawString(244, 656, "FLEXTOUCH PEN")
-    c.setFont("Helvetica", 6.5)
-    c.drawString(330, 659.5, "NR")
+    _draw_drug_entry(c, LEFT_X, 668, "metformin TAB", color=BLACK)
+    _draw_drug_entry(c, NONPREF_X, 668, "AWIQLI (insulin icodec-abae)")
+    _draw_drug_entry(c, 244, 656, "FLEXTOUCH PEN", suffix="NR")
 
     # Row 3-4: Consecutive Independent Red Lines (LASOLEX and MICOCLEAR)
-    y1 = 626
-    c.setFont("Helvetica", 9.5)
-    c.setFillColorRGB(*BLACK)
-    c.drawString(LEFT_X, y1, "clotrimazole CREAM (OTC)")
-
-    c.setFillColorRGB(*PURE_RED)
-    c.drawString(NONPREF_X, y1, "LASOLEX (clotrimazole)")
-    c.setFont("Helvetica", 6.5)
-    c.drawString(334, y1 + 3.5, "NR")
-    c.setFont("Helvetica", 9.5)
-    c.drawString(352, y1, "SOLN (OTC)")
-
-    y2 = 606
-    c.drawString(NONPREF_X, y2, "MICOCLEAR (clotrimazole)")
-    c.setFont("Helvetica", 6.5)
-    c.drawString(346, y2 + 3.5, "NR")
-    c.setFont("Helvetica", 9.5)
-    c.drawString(364, y2, "CREAM")
+    _draw_drug_entry(c, LEFT_X, 626, "clotrimazole CREAM (OTC)", color=BLACK)
+    _draw_drug_entry(c, NONPREF_X, 626, "LASOLEX (clotrimazole)", suffix="NR", trailing="SOLN (OTC)")
+    _draw_drug_entry(c, NONPREF_X, 606, "MICOCLEAR (clotrimazole)", suffix="NR", trailing="CREAM")
 
     # Row 5: Multi-line multi-code Suffix: methylphenidate ER ODT (generic \n COTEMPLA XR)^AL,NR,QL
-    y3 = 566
-    c.setFont("Helvetica", 9.5)
-    c.setFillColorRGB(*BLACK)
-    c.drawString(LEFT_X, y3, "QUILLIVANT XR SUSP")
-
-    c.setFillColorRGB(*PURE_RED)
-    c.drawString(NONPREF_X, y3, "methylphenidate ER ODT (generic")
-    c.drawString(238, 554, "COTEMPLA XR)")
-    c.setFont("Helvetica", 6.5)
-    c.drawString(316, 557.5, "AL,NR,QL")
+    _draw_drug_entry(c, LEFT_X, 566, "QUILLIVANT XR SUSP", color=BLACK)
+    _draw_drug_entry(c, NONPREF_X, 566, "methylphenidate ER ODT (generic")
+    _draw_drug_entry(c, 238, 554, "COTEMPLA XR)", suffix="AL,NR,QL")
 
     # Row 6: Non-drug Red Note to test exclusion
-    y4 = 510
     c.setFont("Helvetica-Oblique", 9)
     c.setFillColorRGB(*PURE_RED)
-    c.drawString(LEFT_X, y4, "Only those products for review are listed.")
+    c.drawString(LEFT_X, 510, "Only those products for review are listed.")
 
     _draw_footer(c, 3)
     c.showPage()
 
+
+def create_sample_pdl(output_path: str = "examples/sample_pdl.pdf"):
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    c = canvas.Canvas(output_path, pagesize=letter)
+    _draw_cover_page(c)
+    _draw_analgesics_page(c)
+    _draw_advanced_cases_page(c)
     c.save()
     print(f"Sample PDL PDF generated at: {output_path}")
 
